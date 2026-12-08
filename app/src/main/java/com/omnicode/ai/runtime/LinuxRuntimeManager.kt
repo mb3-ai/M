@@ -82,6 +82,9 @@ class LinuxRuntimeManager(private val context: Context) {
             }
             prepareNativeLibraryLinks()
             val hasRootfs = File(rootfsDir, ".rootfs_ok_v4").exists() || File(rootfsDir, "bin/bash").exists()
+            if (hasRootfs) {
+                writeAptNetworkConfig()
+            }
             val hasStack = File(rootfsDir, ".stack_verified_v4").exists()
             _isUbuntuReady.value = hasStack || hasRootfs
             appendLog("[Native PRoot] Path: ${prootBinary.absolutePath} (Exists: ${prootBinary.exists()}, Exec: ${prootBinary.canExecute()})")
@@ -90,6 +93,29 @@ class LinuxRuntimeManager(private val context: Context) {
             appendLog("[Android SDK] API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
         } catch (e: Exception) {
             appendLog("[Init Error] ${e.message}")
+        }
+    }
+
+    private fun writeAptNetworkConfig() {
+        try {
+            val resolvConf = File(rootfsDir, "etc/resolv.conf")
+            resolvConf.parentFile?.mkdirs()
+            resolvConf.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+
+            val aptConf = File(rootfsDir, "etc/apt/apt.conf.d/99omnicode")
+            aptConf.parentFile?.mkdirs()
+            aptConf.writeText(
+                """
+                APT::Sandbox::User "root";
+                Acquire::ForceIPv4 "true";
+                Acquire::Retries "5";
+                Acquire::http::Timeout "30";
+                Acquire::https::Timeout "30";
+                APT::Install-Recommends "false";
+                APT::Install-Suggests "false";
+                """.trimIndent() + "\n"
+            )
+        } catch (_: Exception) {
         }
     }
 
@@ -173,18 +199,13 @@ class LinuxRuntimeManager(private val context: Context) {
                 }
 
                 ensureRootfsPermissionsAndShells()
-
-                val resolvConf = File(rootfsDir, "etc/resolv.conf")
-                resolvConf.parentFile?.mkdirs()
-                resolvConf.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
-
-                val aptConf = File(rootfsDir, "etc/apt/apt.conf.d/99sandbox")
-                aptConf.parentFile?.mkdirs()
-                aptConf.writeText("APT::Sandbox::User \"root\";\n")
+                writeAptNetworkConfig()
 
                 rootfsMarker.writeText("ok")
                 _isUbuntuReady.value = true
-                appendLog("[Ubuntu] RootFS extracted & configured.")
+                appendLog("[Ubuntu] RootFS extracted & configured (IPv4 forced).")
+            } else {
+                writeAptNetworkConfig()
             }
 
             updateStatus("Verifying PRoot + Loader inside Ubuntu RootFS...")
@@ -198,11 +219,11 @@ class LinuxRuntimeManager(private val context: Context) {
             val setupScript = """
                 set -e
                 export DEBIAN_FRONTEND=noninteractive
-                apt-get update -y
-                apt-get install -y curl git ca-certificates python3
-                if ! command -v node >/dev/null 2>&1; then
-                    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-                    apt-get install -y nodejs
+                apt-get -o Acquire::ForceIPv4=true update -y
+                apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends curl git ca-certificates python3
+                if ! command -v node >/dev/null 2>&1 || ! node -v | grep -q "^v22"; then
+                    curl -4 -fsSL https://deb.nodesource.com/setup_22.x | bash -
+                    apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends nodejs
                 fi
                 npm config set fund false
                 npm config set audit false
@@ -328,7 +349,6 @@ class LinuxRuntimeManager(private val context: Context) {
         appendLog("[OmniRoute] Starting AI Gateway ($STABLE_OMNIROUTE_VERSION) on http://127.0.0.1:20128 ...")
         runtimeScope.launch {
             try {
-                // Ensure broken 3.8.55 is replaced with verified 3.8.50 if present, then launch directly without npx @latest
                 val startCmd = """
                     CURRENT_VER=$(omniroute --version 2>/dev/null || echo "none")
                     if ! command -v omniroute >/dev/null 2>&1 || echo "${'$'}CURRENT_VER" | grep -q "3.8.55"; then
@@ -439,6 +459,8 @@ class LinuxRuntimeManager(private val context: Context) {
             if (!tmpDir.exists()) tmpDir.mkdirs()
             if (!workspaceDir.exists()) workspaceDir.mkdirs()
 
+            writeAptNetworkConfig()
+
             val wrappedCommand = "mkdir -p /root /workspace /tmp && cd /workspace && $trimmed"
             val cmd = buildProotCommand(wrappedCommand)
             val pb = ProcessBuilder(cmd)
@@ -446,7 +468,6 @@ class LinuxRuntimeManager(private val context: Context) {
             pb.redirectErrorStream(true)
 
             val process = pb.start()
-            // Close stdin immediately so non-interactive commands never hang waiting for EOF
             try {
                 process.outputStream.close()
             } catch (_: Exception) {
