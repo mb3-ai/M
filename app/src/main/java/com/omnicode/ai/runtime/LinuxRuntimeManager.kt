@@ -25,6 +25,11 @@ data class CommandResult(
 
 class LinuxRuntimeManager(private val context: Context) {
 
+    companion object {
+        // Stable verified OmniRoute version (3.8.55 has startup regression on PRoot)
+        const val STABLE_OMNIROUTE_VERSION = "3.8.50"
+    }
+
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val baseDir = File(context.filesDir, "omnicode_env")
@@ -38,9 +43,11 @@ class LinuxRuntimeManager(private val context: Context) {
     private val prootLoader = File(nativeLibDir, "libproot-loader.so")
     private val prootLoader32 = File(nativeLibDir, "libproot-loader32.so")
     private val libTalloc = File(nativeLibDir, "libtalloc.so")
+    private val libAndroidShmem = File(nativeLibDir, "libandroid-shmem.so")
 
     private var omniRouteProcess: Process? = null
     private var openCodeProcess: Process? = null
+
     @Volatile
     private var isInstalling = false
 
@@ -74,7 +81,9 @@ class LinuxRuntimeManager(private val context: Context) {
                 }
             }
             prepareNativeLibraryLinks()
-            _isUbuntuReady.value = File(rootfsDir, ".stack_verified_v4").exists()
+            val hasRootfs = File(rootfsDir, ".rootfs_ok_v4").exists() || File(rootfsDir, "bin/bash").exists()
+            val hasStack = File(rootfsDir, ".stack_verified_v4").exists()
+            _isUbuntuReady.value = hasStack || hasRootfs
             appendLog("[Native PRoot] Path: ${prootBinary.absolutePath} (Exists: ${prootBinary.exists()}, Exec: ${prootBinary.canExecute()})")
             appendLog("[Native Loader] Path: ${prootLoader.absolutePath} (Exists: ${prootLoader.exists()}, Exec: ${prootLoader.canExecute()})")
             appendLog("[Native talloc.so] Path: ${libTalloc.absolutePath} (Exists: ${libTalloc.exists()})")
@@ -100,6 +109,14 @@ class LinuxRuntimeManager(private val context: Context) {
                 }
                 talloc2Link.setReadable(true, false)
                 talloc2Link.setExecutable(true, false)
+            }
+            if (libAndroidShmem.exists()) {
+                val shmemLink = File(nativeShimDir, "libandroid-shmem.so")
+                if (!shmemLink.exists()) {
+                    libAndroidShmem.copyTo(shmemLink, overwrite = true)
+                    shmemLink.setReadable(true, false)
+                    shmemLink.setExecutable(true, false)
+                }
             }
         } catch (e: Exception) {
             appendLog("[Native Link Error] ${e.message}")
@@ -166,6 +183,7 @@ class LinuxRuntimeManager(private val context: Context) {
                 aptConf.writeText("APT::Sandbox::User \"root\";\n")
 
                 rootfsMarker.writeText("ok")
+                _isUbuntuReady.value = true
                 appendLog("[Ubuntu] RootFS extracted & configured.")
             }
 
@@ -176,7 +194,7 @@ class LinuxRuntimeManager(private val context: Context) {
                 return@withContext false
             }
 
-            updateStatus("Installing Node.js 22, Git, OmniRoute & OpenCode (Verified Mode)...")
+            updateStatus("Installing Node.js 22, Git, OmniRoute ($STABLE_OMNIROUTE_VERSION) & OpenCode...")
             val setupScript = """
                 set -e
                 export DEBIAN_FRONTEND=noninteractive
@@ -186,9 +204,13 @@ class LinuxRuntimeManager(private val context: Context) {
                     curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
                     apt-get install -y nodejs
                 fi
-                npm install -g omniroute opencode-ai
+                npm config set fund false
+                npm config set audit false
+                npm install -g omniroute@$STABLE_OMNIROUTE_VERSION opencode-ai
                 node -v
                 npm -v
+                omniroute --version || true
+                opencode --version || true
                 echo "VERIFIED_OK"
             """.trimIndent()
 
@@ -201,7 +223,7 @@ class LinuxRuntimeManager(private val context: Context) {
             syncOpenCodeConfig()
             File(rootfsDir, ".stack_verified_v4").writeText("verified")
             _isUbuntuReady.value = true
-            updateStatus("SUCCESS: Ubuntu + Node.js + OmniRoute + OpenCode Verified!")
+            updateStatus("SUCCESS: Ubuntu + Node.js + OmniRoute $STABLE_OMNIROUTE_VERSION + OpenCode Verified!")
             return@withContext true
         } catch (e: Exception) {
             updateStatus("Setup Exception: ${e.message ?: "Unknown error"}")
@@ -302,11 +324,20 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     suspend fun startOmniRoute() = withContext(Dispatchers.IO) {
-        if (_isOmniRouteRunning.value) return@withContext
-        appendLog("[OmniRoute] Starting AI Gateway on http://127.0.0.1:20128 ...")
+        if (_isOmniRouteRunning.value && isPortOpen("127.0.0.1", 20128)) return@withContext
+        appendLog("[OmniRoute] Starting AI Gateway ($STABLE_OMNIROUTE_VERSION) on http://127.0.0.1:20128 ...")
         runtimeScope.launch {
             try {
-                val cmd = buildProotCommand("npx omniroute --port 20128")
+                // Ensure broken 3.8.55 is replaced with verified 3.8.50 if present, then launch directly without npx @latest
+                val startCmd = """
+                    CURRENT_VER=$(omniroute --version 2>/dev/null || echo "none")
+                    if ! command -v omniroute >/dev/null 2>&1 || echo "${'$'}CURRENT_VER" | grep -q "3.8.55"; then
+                        echo "[OmniRoute] Installing verified omniroute@$STABLE_OMNIROUTE_VERSION..."
+                        npm install -g omniroute@$STABLE_OMNIROUTE_VERSION
+                    fi
+                    omniroute --port 20128
+                """.trimIndent()
+                val cmd = buildProotCommand(startCmd)
                 val pb = ProcessBuilder(cmd)
                 setupProotEnv(pb)
                 pb.redirectErrorStream(true)
@@ -317,7 +348,7 @@ class LinuxRuntimeManager(private val context: Context) {
                 _isOmniRouteRunning.value = false
             }
         }
-        repeat(25) {
+        repeat(60) {
             delay(1000)
             if (isPortOpen("127.0.0.1", 20128)) {
                 _isOmniRouteRunning.value = true
@@ -325,7 +356,7 @@ class LinuxRuntimeManager(private val context: Context) {
                 return@withContext
             }
         }
-        appendLog("[OmniRoute] Warning: Port 20128 did not respond within 25s.")
+        appendLog("[OmniRoute] Warning: Port 20128 did not respond within 60s. Check logs above.")
     }
 
     fun stopOmniRoute() {
@@ -339,12 +370,18 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     suspend fun startOpenCodeServer() = withContext(Dispatchers.IO) {
-        if (_isOpenCodeRunning.value) return@withContext
+        if (_isOpenCodeRunning.value && isPortOpen("127.0.0.1", 4096)) return@withContext
         syncOpenCodeConfig()
         appendLog("[OpenCode] Starting OpenCode Server on :4096...")
         runtimeScope.launch {
             try {
-                val cmd = buildProotCommand("npx opencode serve --port 4096")
+                val startCmd = """
+                    if ! command -v opencode >/dev/null 2>&1; then
+                        npm install -g opencode-ai
+                    fi
+                    opencode serve --port 4096
+                """.trimIndent()
+                val cmd = buildProotCommand(startCmd)
                 val pb = ProcessBuilder(cmd)
                 setupProotEnv(pb)
                 pb.redirectErrorStream(true)
@@ -368,35 +405,68 @@ class LinuxRuntimeManager(private val context: Context) {
         appendLog("[OpenCode] Stopped.")
     }
 
+    fun clearTerminalLogs() {
+        _terminalLogs.value = "root@omnicode:/workspace# [Terminal Cleared]\n"
+    }
+
     suspend fun executeInUbuntu(
         command: String,
         forceRootfs: Boolean = false,
         extraEnv: Map<String, String> = emptyMap()
     ): CommandResult = withContext(Dispatchers.IO) {
-        appendLog("root@omnicode:/workspace# $command")
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) {
+            return@withContext CommandResult(0, "")
+        }
+        if (trimmed == "clear" || trimmed == "cls" || trimmed == "reset") {
+            clearTerminalLogs()
+            return@withContext CommandResult(0, "")
+        }
+
+        appendLog("\nroot@omnicode:/workspace# $trimmed")
         return@withContext try {
-            if (!prootBinary.exists() || (!forceRootfs && !_isUbuntuReady.value)) {
-                return@withContext CommandResult(-1, "Ubuntu Runtime is not installed yet. Please install it first.")
+            val rootfsExists = File(rootfsDir, "bin/bash").exists() || File(rootfsDir, "bin/sh").exists()
+            if (!prootBinary.exists()) {
+                val msg = "PRoot binary missing in nativeLibraryDir."
+                appendLog(msg)
+                return@withContext CommandResult(-1, msg)
+            }
+            if (!forceRootfs && !rootfsExists) {
+                val msg = "Ubuntu RootFS not extracted yet. Please tap 'Install & Verify Linux + AI Stack' on Home tab first."
+                appendLog(msg)
+                return@withContext CommandResult(-1, msg)
             }
             if (!tmpDir.exists()) tmpDir.mkdirs()
             if (!workspaceDir.exists()) workspaceDir.mkdirs()
 
-            val wrappedCommand = "mkdir -p /root /workspace /tmp && cd /workspace && $command"
+            val wrappedCommand = "mkdir -p /root /workspace /tmp && cd /workspace && $trimmed"
             val cmd = buildProotCommand(wrappedCommand)
             val pb = ProcessBuilder(cmd)
             setupProotEnv(pb, extraEnv)
             pb.redirectErrorStream(true)
 
             val process = pb.start()
+            // Close stdin immediately so non-interactive commands never hang waiting for EOF
+            try {
+                process.outputStream.close()
+            } catch (_: Exception) {
+            }
+
             val output = StringBuilder()
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
-                    output.append(line).append("\n")
-                    appendLog(line ?: "")
+                    val cleanLine = (line ?: "").replace(Regex("\u001B\\[[;\\d]*[ -/]*[@-~]"), "")
+                    output.append(cleanLine).append("\n")
+                    appendLog(cleanLine)
                 }
             }
             val code = process.waitFor()
+            if (code == 0 && output.isEmpty()) {
+                appendLog("[OK]")
+            } else if (code != 0) {
+                appendLog("[Exit Code: $code]")
+            }
             CommandResult(code, output.toString())
         } catch (e: Exception) {
             val err = "Exec Exception: ${e.message}"
@@ -439,7 +509,8 @@ class LinuxRuntimeManager(private val context: Context) {
         env["HOME"] = "/root"
         env["TMPDIR"] = "/tmp"
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        env["TERM"] = "xterm-256color"
+        env["TERM"] = "dumb"
+        env["NO_COLOR"] = "1"
         env.putAll(extraEnv)
     }
 
@@ -537,7 +608,8 @@ class LinuxRuntimeManager(private val context: Context) {
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
-                    appendLog("$prefix $line")
+                    val cleanLine = (line ?: "").replace(Regex("\u001B\\[[;\\d]*[ -/]*[@-~]"), "")
+                    appendLog("$prefix $cleanLine")
                 }
             }
         } catch (e: Exception) {
@@ -559,7 +631,7 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     private fun appendLog(msg: String) {
-        val updated = (_terminalLogs.value + "\n" + msg).takeLast(20000)
+        val updated = (_terminalLogs.value + "\n" + msg).takeLast(25000)
         _terminalLogs.value = updated
     }
 
